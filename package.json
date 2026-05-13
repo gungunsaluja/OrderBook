@@ -1,0 +1,16 @@
+{
+  "name": "distributed-exchange",
+  "version": "1.0.0",
+  "description": "Simplified distributed P2P exchange using Grenache",
+  "main": "src/client.js",
+  "scripts": {
+    "start": "node src/client.js"
+  },
+  "keywords": ["p2p", "exchange", "orderbook", "grenache"],
+  "license": "MIT",
+  "dependencies": {
+    "grenache-nodejs-http": "^1.0.2",
+    "grenache-nodejs-link": "^1.0.2",
+    "uuid": "^9.0.0"
+  }
+}
