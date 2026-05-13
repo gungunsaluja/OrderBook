@@ -7,6 +7,7 @@ const OrderBook = require('./OrderBook')
 const OrderMatcher = require('./OrderMatcher')
 
 const SERVICE_NAME = 'orderbook_service'
+const SEEN_ORDER_TTL_MS = 5 * 60 * 1000
 
 class ExchangeNode {
   constructor ({ grapeUrl, port }) {
@@ -14,7 +15,7 @@ class ExchangeNode {
     this.port = port || 1024 + Math.floor(Math.random() * 1000)
     this.orderBook = new OrderBook()
     this.matcher = new OrderMatcher()
-    this.seenOrders = new Set()
+    this.seenOrders = new Map()
 
     this.link = new Link({ grape: grapeUrl || 'http://127.0.0.1:30001' })
     this.link.start()
@@ -24,12 +25,20 @@ class ExchangeNode {
 
     this.service = this.server.transport('server')
     this.service.listen(this.port)
+    this.service.on('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error(`[Node ${this.id}] Port ${this.port} already in use. Set a different PORT env var.`)
+        process.exit(1)
+      }
+      console.error(`[Node ${this.id}] Server error:`, err.message)
+    })
 
     this.client = new PeerRPCClient(this.link, {})
     this.client.init()
 
     this._setupRequestHandler()
     this._startAnnouncing()
+    this._startSeenOrdersEviction()
 
     console.log(`[Node ${this.id}] Started on port ${this.port}`)
   }
@@ -46,7 +55,7 @@ class ExchangeNode {
 
     console.log(`[Node ${this.id}] Submitting order: ${order.type} ${order.quantity}@${order.price} (${order.id.slice(0, 8)})`)
 
-    this.seenOrders.add(order.id)
+    this._markSeen(order.id)
 
     const { fills, remainder } = this.matcher.match(order, this.orderBook)
 
@@ -62,7 +71,10 @@ class ExchangeNode {
       console.log(`[Node ${this.id}] Remainder added to book: ${remainder.quantity}@${remainder.price}`)
     }
 
-    this._broadcast(order)
+
+    if (remainder) {
+      this._broadcast(remainder)
+    }
 
     return { fills, remainder }
   }
@@ -76,12 +88,12 @@ class ExchangeNode {
 
       const order = payload
 
-      if (this.seenOrders.has(order.id)) {
+      if (this._hasSeen(order.id)) {
         handler.reply(null, { ok: true, duplicate: true })
         return
       }
 
-      this.seenOrders.add(order.id)
+      this._markSeen(order.id)
 
       console.log(`[Node ${this.id}] Received order from peer: ${order.type} ${order.quantity}@${order.price} (${order.id.slice(0, 8)})`)
 
@@ -102,10 +114,34 @@ class ExchangeNode {
     })
   }
 
+  _hasSeen (id) {
+    const exp = this.seenOrders.get(id)
+    if (exp === undefined) return false
+    if (Date.now() > exp) {
+      this.seenOrders.delete(id)
+      return false
+    }
+    return true
+  }
+
+  _markSeen (id) {
+    this.seenOrders.set(id, Date.now() + SEEN_ORDER_TTL_MS)
+  }
+
   _startAnnouncing () {
     this._announceInterval = setInterval(() => {
       this.link.announce(SERVICE_NAME, this.service.port, {})
     }, 1000)
+  }
+
+  _startSeenOrdersEviction () {
+    // Sweep expired entries every minute to keep the map bounded
+    this._evictionInterval = setInterval(() => {
+      const now = Date.now()
+      for (const [id, exp] of this.seenOrders) {
+        if (now > exp) this.seenOrders.delete(id)
+      }
+    }, 60 * 1000)
   }
 
   _broadcast (order) {
@@ -130,6 +166,8 @@ class ExchangeNode {
 
   stop () {
     clearInterval(this._announceInterval)
+    clearInterval(this._evictionInterval)
+    try { this.service.close() } catch (_) {}
     this.link.stop()
   }
 }
